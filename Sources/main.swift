@@ -187,6 +187,9 @@ final class NotchModel: ObservableObject {
     @Published var fileDragActive = false
     @Published var limitAlert: LimitAlert? = nil
     @Published var terminalAlert: TerminalEvent? = nil
+    @Published var systemAlert: SystemAlert? = nil
+    /// Statistik sistem terbaru — hanya diperbarui saat widget Sistem terlihat.
+    @Published var systemStats: SystemSnapshot? = nil
     // Pengaturan › Notifikasi
     @Published var limitWarn: Int { didSet { UserDefaults.standard.set(limitWarn, forKey: "limitWarn") } }
     @Published var limitCritical: Int { didSet { UserDefaults.standard.set(limitCritical, forKey: "limitCritical") } }
@@ -197,6 +200,10 @@ final class NotchModel: ObservableObject {
             Self.writeTerminalMinSeconds(terminalMinSeconds)
         }
     }
+    @Published var systemAlertsEnabled: Bool { didSet { UserDefaults.standard.set(systemAlertsEnabled, forKey: "systemAlerts") } }
+    @Published var cpuAlertPercent: Int { didSet { UserDefaults.standard.set(cpuAlertPercent, forKey: "cpuAlertPercent") } }
+    @Published var cpuAlertSeconds: Int { didSet { UserDefaults.standard.set(cpuAlertSeconds, forKey: "cpuAlertSeconds") } }
+    @Published var diskAlertGB: Int { didSet { UserDefaults.standard.set(diskAlertGB, forKey: "diskAlertGB") } }
     // Pengaturan › Tampilan
     @Published var placement: Placement { didSet { UserDefaults.standard.set(placement.rawValue, forKey: "placement") } }
     /// Posisi tab sisi sepanjang tepi: 0 = atas, 1 = bawah (digeser dengan ⌥ + drag).
@@ -262,6 +269,16 @@ final class NotchModel: ObservableObject {
     private let limitWatcher = LimitWatcher()
     private var limitQueue: [LimitAlert] = []
     private var terminalQueue: [TerminalEvent] = []
+    private var systemQueue: [SystemAlert] = []
+    private let systemSampler = SystemSampler()
+    private let systemWatcher = SystemAlertWatcher()
+    private let systemWork = DispatchQueue(label: "notchisland.system", qos: .utility)
+    private var systemBusy = false
+    private var systemTick = 0
+    private var lastSystemSample = Date.distantPast
+    private var lastDiskSample = Date.distantPast
+    /// Diisi AppDelegate: buka island di widget Sistem (saat peringatan sistem diklik).
+    var onShowSystem: (() -> Void)?
     private var alertWork: DispatchWorkItem?
     private let claude = ClaudeMonitor()
     private let claudeQueue = DispatchQueue(label: "notchisland.claude", qos: .utility)
@@ -289,6 +306,15 @@ final class NotchModel: ObservableObject {
                 defaults.set(widgets.map(\.rawValue), forKey: "enabledWidgets")
             }
         }
+        // Widget Sistem ikut aktif sekali untuk pengaturan yang sudah tersimpan.
+        if !defaults.bool(forKey: "addedSystem") {
+            defaults.set(true, forKey: "addedSystem")
+            if defaults.stringArray(forKey: "enabledWidgets") != nil, !widgets.contains(.system) {
+                let current = widgets
+                widgets = WidgetKind.allCases.filter { current.contains($0) || $0 == .system }
+                defaults.set(widgets.map(\.rawValue), forKey: "enabledWidgets")
+            }
+        }
         // Widget Shelf ikut aktif sekali untuk pengaturan yang sudah tersimpan.
         if !defaults.bool(forKey: "addedShelf") {
             defaults.set(true, forKey: "addedShelf")
@@ -313,6 +339,10 @@ final class NotchModel: ObservableObject {
         limitWarn = defaults.object(forKey: "limitWarn") as? Int ?? 80
         limitCritical = defaults.object(forKey: "limitCritical") as? Int ?? 95
         limitResetAlerts = defaults.object(forKey: "limitResetAlerts") as? Bool ?? true
+        systemAlertsEnabled = defaults.object(forKey: "systemAlerts") as? Bool ?? true
+        cpuAlertPercent = defaults.object(forKey: "cpuAlertPercent") as? Int ?? 90
+        cpuAlertSeconds = defaults.object(forKey: "cpuAlertSeconds") as? Int ?? 120
+        diskAlertGB = defaults.object(forKey: "diskAlertGB") as? Int ?? 10
         let minSeconds = defaults.object(forKey: "terminalMinSeconds") as? Int ?? 30
         terminalMinSeconds = minSeconds
         showIdleWithoutNotch = defaults.object(forKey: "showIdleWithoutNotch") as? Bool ?? false
@@ -339,7 +369,86 @@ final class NotchModel: ObservableObject {
         refreshMedia()
         checkLimits()
         checkTerminal()
+        checkSystem()
         pruneShelf()
+    }
+
+    // MARK: Monitor sistem
+
+    /// Widget Sistem sedang terlihat → statistik dipublikasikan tiap 2 detik.
+    private var systemVisible: Bool {
+        placement == .top && expanded && selectedWidget == .system && enabledWidgets.contains(.system)
+    }
+
+    /// Pembacaan berjalan di antrean latar: tiap 2 detik saat widget terlihat, tiap 5 detik untuk
+    /// peringatan, dan berhenti sama sekali bila keduanya tidak dipakai.
+    private func checkSystem() {
+        systemTick += 1
+        let visible = systemVisible
+        let due = visible ? now.timeIntervalSince(lastSystemSample) >= 1.9 : systemTick % 5 == 0
+        guard due, visible || systemAlertsEnabled, !systemBusy else { return }
+        systemBusy = true
+        lastSystemSample = now
+        let alerting = systemAlertsEnabled
+        // Ruang disk lebih mahal dibaca (±12 ms) dan jarang berubah.
+        let diskDue = now.timeIntervalSince(lastDiskSample) >= (visible ? 10 : 60)
+        if diskDue { lastDiskSample = now }
+        systemWatcher.cpuPercent = Double(cpuAlertPercent)
+        systemWatcher.cpuSeconds = TimeInterval(cpuAlertSeconds)
+        systemWatcher.diskFreeGB = Double(diskAlertGB)
+        let date = now
+        systemWork.async { [weak self] in
+            guard let self else { return }
+            let snap = self.systemSampler.sample(processes: true, network: visible, disk: diskDue)
+            let alerts = alerting ? self.systemWatcher.observe(snap, now: date) : []
+            DispatchQueue.main.async {
+                self.systemBusy = false
+                if self.systemVisible || self.systemStats == nil { self.systemStats = snap }
+                guard self.systemAlertsEnabled, !alerts.isEmpty else { return }
+                self.systemQueue += alerts.prefix(2)
+                self.showNextSystemAlert()
+            }
+        }
+    }
+
+    private func showNextSystemAlert() {
+        guard systemAlert == nil, !systemQueue.isEmpty else { return }
+        let alert = systemQueue.removeFirst()
+        systemAlert = alert
+        if soundOnClaudeDone { NSSound(named: alert.critical ? "Sosumi" : "Funk")?.play() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+            guard self?.systemAlert == alert else { return }
+            self?.dismissSystemAlert()
+        }
+    }
+
+    private func dismissSystemAlert() {
+        systemAlert = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in self?.showNextSystemAlert() }
+    }
+
+    /// Klik peringatan sistem → buka widget Sistem (berisi daftar app terberat & tombol keluar).
+    func openSystemAlert() {
+        dismissSystemAlert()
+        if enabledWidgets.contains(.system), placement == .top, let show = onShowSystem {
+            show()
+        } else {
+            SystemApps.openActivityMonitor()
+        }
+    }
+
+    func testSystemAlerts() {
+        var s = systemStats ?? SystemSnapshot()
+        let app = s.topCPU.first.map { AppLoad(id: $0.id, name: $0.name, bundlePath: $0.bundlePath, cpu: 148, memory: $0.memory) }
+            ?? AppLoad(id: "test", name: "Google Chrome", bundlePath: nil, cpu: 148, memory: 2_400_000_000)
+        s.diskFree = 7_800_000_000
+        systemQueue += [
+            SystemAlert(id: "test-cpu", kind: .cpu, critical: false, app: app, snapshot: s),
+            SystemAlert(id: "test-mem", kind: .memory, critical: true, app: s.topMemory.first ?? app, snapshot: s),
+            SystemAlert(id: "test-thermal", kind: .thermal, critical: false, app: nil, snapshot: s),
+            SystemAlert(id: "test-disk", kind: .disk, critical: false, app: nil, snapshot: s),
+        ]
+        showNextSystemAlert()
     }
 
     // MARK: Notifikasi command terminal
@@ -391,7 +500,7 @@ final class NotchModel: ObservableObject {
     var clickableWing: CGFloat? {
         // Island disembunyikan saat full-screen di layar tanpa notch → jangan tangkap klik.
         if !geometry.hasPhysicalNotch, fullscreenActive { return nil }
-        if terminalAlert != nil { return 140 }
+        if terminalAlert != nil || systemAlert != nil { return 140 }
         if limitAlert != nil || chargeAlert { return nil }
         let claudeOn = enabledWidgets.contains(.claude), agOn = enabledWidgets.contains(.antigravity)
         if (claudeOn && primaryClaude?.isWaiting == true) || (agOn && agActivity?.state == .waiting) { return 130 }
@@ -483,6 +592,8 @@ final class NotchModel: ObservableObject {
     func autoSelectWidget() {
         if fileDragActive, enabledWidgets.contains(.shelf) {
             selectedWidget = .shelf
+        } else if systemAlert != nil, enabledWidgets.contains(.system) {
+            selectedWidget = .system
         } else if enabledWidgets.contains(.claude), primaryClaude?.isActive == true {
             selectedWidget = .claude
         } else if enabledWidgets.contains(.antigravity), let a = agActivity, a.state != .idle {
@@ -823,11 +934,12 @@ struct NotchView: View {
     private var topR: CGFloat { model.expanded ? 14 : 6 }
     /// Live activity saat pulau tertutup, urut prioritas.
     private enum Agent: Equatable { case claude, antigravity }
-    private enum Compact: Equatable { case none, charge, limit(LimitAlert), terminal(TerminalEvent), done(Agent), waiting(Agent), working(Agent), media, claudeIdle }
+    private enum Compact: Equatable { case none, charge, limit(LimitAlert), system(SystemAlert), terminal(TerminalEvent), done(Agent), waiting(Agent), working(Agent), media, claudeIdle }
 
     private var compact: Compact {
         if model.chargeAlert { return .charge }
         if let alert = model.limitAlert { return .limit(alert) }
+        if let alert = model.systemAlert { return .system(alert) }
         if let event = model.terminalAlert { return .terminal(event) }
         let claudeOn = model.enabledWidgets.contains(.claude)
         let agOn = model.enabledWidgets.contains(.antigravity)
@@ -868,7 +980,7 @@ struct NotchView: View {
         case .charge: return 104
         case .limit: return 116
         case .waiting: return 130
-        case .terminal: return 140
+        case .terminal, .system: return 140
         case .media: return 64
         default: return compactAgent.flatMap(headline) != nil ? 72 : 64
         }
@@ -917,6 +1029,9 @@ struct NotchView: View {
                         .transition(contentTransition)
                 } else if compact == .media {
                     mediaCompactContent
+                        .transition(contentTransition)
+                } else if case .system(let alert) = compact {
+                    systemCompactContent(alert)
                         .transition(contentTransition)
                 } else if case .terminal(let event) = compact {
                     terminalCompactContent(event)
@@ -1084,6 +1199,39 @@ struct NotchView: View {
         .frame(height: g.notchSize.height)
     }
 
+    // Peringatan sistem: ikon app/gejala + judul di kiri, nilainya di kanan. Klik → widget Sistem.
+    private func systemCompactContent(_ a: SystemAlert) -> some View {
+        HStack(spacing: 6) {
+            HStack(spacing: 6) {
+                if a.kind == .cpu, let app = a.app, let icon = SystemApps.icon(app) {
+                    Image(nsImage: icon).resizable().frame(width: 16, height: 16)
+                } else {
+                    Image(systemName: a.symbol)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(a.tint)
+                }
+                Text(a.title)
+                    .font(.system(size: 11, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+            }
+            .frame(maxWidth: wing - 20, alignment: .leading)
+            Spacer(minLength: 8)
+            Text(a.value)
+                .font(.system(size: 11, weight: .semibold))
+                .monospacedDigit()
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .foregroundStyle(a.tint)
+                .frame(maxWidth: wing - 20, alignment: .trailing)
+        }
+        .padding(.horizontal, topR + 14)
+        .frame(height: g.notchSize.height)
+        .contentShape(Rectangle())
+        .onTapGesture { model.openSystemAlert() }
+        .help(a.detail)
+    }
+
     // Command terminal selesai: ✓/✗ + command di kiri, exit code & durasi di kanan. Klik → buka terminalnya.
     private func terminalCompactContent(_ e: TerminalEvent) -> some View {
         HStack(spacing: 6) {
@@ -1210,6 +1358,8 @@ struct NotchView: View {
             CalendarWidget(model: model)
         case .shelf:
             ShelfWidget(model: model)
+        case .system:
+            SystemWidget(model: model)
         case .clock:
             HStack(spacing: 10) {
                 clockTile
@@ -1367,6 +1517,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func applicationDidFinishLaunching(_ note: Notification) {
         guard let screen = NotchDetector.preferredScreen() else { return }
         model = NotchModel(geometry: NotchDetector.detect(on: screen))
+        model.onShowSystem = { [weak self] in
+            guard let self else { return }
+            if !self.model.expanded { self.expandIsland() }
+            self.model.selectedWidget = .system
+        }
 
         panel = NotchPanel(frame: panelFrame())
         let host = FirstMouseHostingView(rootView: NotchView(model: model))
@@ -1639,7 +1794,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let dragging = NSEvent.pressedMouseButtons & 1 != 0
 
         checkFileDrag(at: p)
-        if !model.expanded, model.terminalAlert != nil, let wing = model.clickableWing {
+        if !model.expanded, model.terminalAlert != nil || model.systemAlert != nil, let wing = model.clickableWing {
             panel.ignoresMouseEvents = !g.notchRect.insetBy(dx: -(wing + 6), dy: -4).contains(p)
             return
         }
@@ -1689,6 +1844,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let tests = NSMenu()
         tests.addItem(withTitle: "Charger", action: #selector(testChargeAlert), keyEquivalent: "").target = self
         tests.addItem(withTitle: "Peringatan limit", action: #selector(testLimitAlert), keyEquivalent: "").target = self
+        tests.addItem(withTitle: "Peringatan sistem", action: #selector(testSystemAlert), keyEquivalent: "").target = self
         tests.addItem(withTitle: "Command terminal", action: #selector(testTerminalAlert), keyEquivalent: "").target = self
         let testItem = NSMenuItem(title: "Tes notifikasi", action: nil, keyEquivalent: "")
         testItem.submenu = tests
@@ -1714,7 +1870,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             relayout: { [weak self] in self?.relayout() },
             testCharge: { [weak self] in self?.model.showChargeAlert() },
             testLimit: { [weak self] in self?.model.testLimitAlerts() },
-            testTerminal: { [weak self] in self?.model.testTerminalAlerts() })
+            testTerminal: { [weak self] in self?.model.testTerminalAlerts() },
+            testSystem: { [weak self] in self?.model.testSystemAlerts() })
     }
 
     @objc func openSettings() { settings.show(model: model, actions: settingsActions) }
@@ -1730,6 +1887,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func redetect() { relayout() }
     @objc func testChargeAlert() { model.showChargeAlert() }
     @objc func testLimitAlert() { model.testLimitAlerts() }
+    @objc func testSystemAlert() { model.testSystemAlerts() }
     @objc func testTerminalAlert() { model.testTerminalAlerts() }
 
     // MARK: Integrasi (hook)
@@ -1848,6 +2006,48 @@ if CommandLine.arguments.contains("--test-limits") {
             return "\(a.kind) \(Int(a.percent))%\(eta)"
         }
         print("menit \(Int(at / 60)) · \(Int(percent))% → \(desc.isEmpty ? "-" : desc.joined(separator: ", "))")
+    }
+    exit(0)
+}
+
+// Debug: `NotchIsland --print-system` mencetak statistik sistem (dua sampel, jeda 2 detik) lalu keluar.
+if CommandLine.arguments.contains("--print-system") {
+    let sampler = SystemSampler()
+    _ = sampler.sample(processes: true, network: true, disk: true)
+    Thread.sleep(forTimeInterval: 2)
+    let clock = ContinuousClock()
+    var s = SystemSnapshot()
+    let took = clock.measure { s = sampler.sample(processes: true, network: true, disk: true) }
+    print("CPU \(Int(s.cpu))% · memori \(SystemFormat.bytes(s.memUsed)) / \(SystemFormat.bytes(s.memTotal)) (\(s.pressure.title)) · suhu \(s.thermal.rawValue)")
+    print("disk sisa \(SystemFormat.bytes(UInt64(s.diskFree ?? 0))) / \(SystemFormat.bytes(UInt64(s.diskTotal ?? 0))) · ↓\(SystemFormat.rate(s.netIn)) ↑\(SystemFormat.rate(s.netOut))")
+    print("CPU teratas:"); s.topCPU.forEach { print(String(format: "  %6.1f%%  %@", $0.cpu, $0.name)) }
+    print("Memori teratas:"); s.topMemory.forEach { print("  \(SystemFormat.bytes($0.memory))  \($0.name)") }
+    print("waktu sampel: \(took)")
+    exit(0)
+}
+
+// Debug: `NotchIsland --render-system <file.png>` merender widget Sistem dengan data asli lalu keluar.
+if let i = CommandLine.arguments.firstIndex(of: "--render-system"), i + 1 < CommandLine.arguments.count,
+   let screen = NotchDetector.preferredScreen() {
+    let model = NotchModel(geometry: NotchDetector.detect(on: screen))
+    let sampler = SystemSampler()
+    _ = sampler.sample(processes: true, network: true, disk: true)
+    Thread.sleep(forTimeInterval: 2)
+    model.systemStats = sampler.sample(processes: true, network: true, disk: true)
+    let width = model.expandedSize.width - 2 * 14 - 2 * 14
+    let view = SystemWidget(model: model)
+        .frame(width: width, height: WidgetKind.system.contentHeight)
+        .padding(14)
+        .background(Color.black)
+        .environment(\.colorScheme, .dark)
+        .foregroundStyle(.white)
+    MainActor.assumeIsolated {
+        let renderer = ImageRenderer(content: view)
+        renderer.scale = 2
+        if let cg = renderer.cgImage {
+            let rep = NSBitmapImageRep(cgImage: cg)
+            try? rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
+        }
     }
     exit(0)
 }

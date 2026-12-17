@@ -26,6 +26,8 @@ App otomatis mendeteksi device dan ukuran notch, jadi posisinya presisi. Di laya
 | Command terminal ≥30 dtk selesai | ✓ / ✗ · command · durasi (klik → buka terminal) | Tink / Basso |
 | Media mulai diputar / berganti | thumbnail + equalizer (4 dtk) | – |
 | Charger dicolok | ⚡ "Mengisi Daya" + baterai | – |
+| Satu app memakai CPU tinggi terus-menerus | Ikon app + "CPU 142%" | widget Sistem |
+| Memori hampir penuh / Mac kepanasan / disk hampir penuh | Gejala + app terboros atau sisa disk | widget Sistem |
 
 **Klik** sisi kiri/kanan notch saat live activity agent atau terminal tampil untuk langsung membuka app-nya (Claude Desktop / terminal tempat Claude berjalan, Antigravity, atau terminal command). Arahkan kursor ke notch untuk membuka island.
 
@@ -39,6 +41,14 @@ Seret file dari Finder/desktop ke arah notch: island terbuka di tab **Shelf** de
 - **AirDrop** — lepas file di sini untuk langsung membuka pemilih perangkat AirDrop, atau klik untuk mengirim semua isi shelf.
 
 Di MacBook ber-notch, area notch fisik (yang memang tertutup kamera) menjadi penangkap seretan, jadi island selalu terbuka saat file diseret ke sana.
+
+### Monitor sistem
+
+Tab **Sistem** menampilkan cincin CPU, RAM, dan disk, kecepatan jaringan, serta 3 app terberat (urut CPU atau memori). Tombol ⓧ menutup app; klik kanan untuk *Keluar paksa* atau *Buka Monitor Aktivitas*. Helper app ikut dihitung ke app induknya (mis. semua proses "Google Chrome Helper" → Google Chrome).
+
+Notch juga melebar sekilas saat ada yang tidak beres: satu app memakai CPU di atas ambang terus-menerus (bawaan 90% selama 2 menit; 100% = satu inti penuh, seperti di Monitor Aktivitas), memori Mac naik ke level *tinggi*/*penuh*, Mac kepanasan sampai kinerjanya diturunkan, atau sisa disk di bawah 10 GB (sekali sehari). Klik peringatannya untuk membuka tab Sistem. Ambangnya diatur di **Pengaturan › Notifikasi › Sistem**.
+
+Pembacaannya memakai API kernel langsung (tanpa menjalankan `top`/`ps`): sekitar 1 ms tiap 5 detik di latar, dan tiap 2 detik hanya saat tab Sistem terbuka.
 
 ### Mode sisi layar (opsional)
 

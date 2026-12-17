@@ -55,7 +55,7 @@ struct SideTabShape: Shape {
 // MARK: - Notifikasi sekilas di samping tab
 
 struct SideToast: Equatable {
-    enum Action: Equatable { case none, agent(WidgetKind), terminal }
+    enum Action: Equatable { case none, agent(WidgetKind), terminal, system }
     let symbol: String
     let tint: Color
     let title: String
@@ -92,6 +92,9 @@ extension NotchModel {
                                  title: "Limit reset", detail: a.title, action: .agent(a.provider))
             }
         }
+        if let a = systemAlert {
+            return SideToast(symbol: a.symbol, tint: a.tint, title: "\(a.title) · \(a.value)", detail: a.detail, action: .system)
+        }
         if let e = terminalAlert {
             return SideToast(symbol: e.succeeded ? "checkmark.circle.fill" : "xmark.circle.fill",
                              tint: e.succeeded ? Palette.green : Palette.red, title: e.command,
@@ -126,6 +129,7 @@ extension NotchModel {
         case .none: break
         case .agent(let kind): openAgent(kind)
         case .terminal: openTerminalAlert()
+        case .system: openSystemAlert()
         }
     }
 }

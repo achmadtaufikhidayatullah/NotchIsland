@@ -12,6 +12,7 @@ struct SettingsActions {
     let testCharge: () -> Void
     let testLimit: () -> Void
     let testTerminal: () -> Void
+    let testSystem: () -> Void
 }
 
 enum SettingsSection: String, CaseIterable, Identifiable {
@@ -238,7 +239,7 @@ struct SettingsView: View {
     private var notifications: some View {
         Group {
             Section {
-                Toggle("Bunyi notifikasi (agent, limit, terminal)", isOn: $model.soundOnClaudeDone)
+                Toggle("Bunyi notifikasi (agent, limit, terminal, sistem)", isOn: $model.soundOnClaudeDone)
             }
             Section {
                 sliderRow("Peringatan pertama", value: $model.limitWarn, range: 50...95, suffix: "%")
@@ -256,6 +257,15 @@ struct SettingsView: View {
                 Text(state.terminalHook
                      ? "Ambang baru berlaku di jendela terminal yang dibuka setelah ini."
                      : "Hook terminal belum terpasang — aktifkan di Integrasi.")
+            }
+            Section {
+                Toggle("Peringatan sistem", isOn: $model.systemAlertsEnabled)
+                sliderRow("CPU satu app di atas", value: $model.cpuAlertPercent, range: 50...300, suffix: "%")
+                sliderRow("Selama minimal", value: $model.cpuAlertSeconds, range: 30...600, suffix: " dtk")
+                sliderRow("Sisa disk di bawah", value: $model.diskAlertGB, range: 5...50, suffix: " GB")
+                Button("Tes peringatan sistem", action: actions.testSystem)
+            } header: { Text("Sistem") } footer: {
+                Text("Notch melebar sekilas saat satu app memakai CPU tinggi terus-menerus, memori Mac hampir penuh, Mac kepanasan, atau disk hampir penuh. 100% = satu inti CPU penuh, seperti di Monitor Aktivitas.")
             }
             Section {
                 Button("Tes notifikasi charger", action: actions.testCharge)

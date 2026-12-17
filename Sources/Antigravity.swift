@@ -55,18 +55,41 @@ final class AntigravityMonitor {
                              lastWrite: mtime, conversation: conversation, stalled: stalled)
     }
 
+    private var newest: (URL, Date)?
+    private var rootStamps: [Date] = []
+    private var lastFullScan = Date.distantPast
+
+    /// Transkrip yang paling baru ditulis. Memindai semua percakapan (bisa ratusan folder) hanya saat
+    /// folder brain berubah (percakapan baru) atau tiap 30 detik; selebihnya cukup cek file terakhir.
     private func newestTranscript() -> (URL, Date)? {
+        let stamps = Self.roots.map { Self.mtime($0.path) ?? .distantPast }
+        if newest == nil || stamps != rootStamps || Date().timeIntervalSince(lastFullScan) >= 30 {
+            rootStamps = stamps
+            lastFullScan = Date()
+            newest = scanTranscripts()
+        } else if let (url, _) = newest {
+            newest = Self.mtime(url.path).map { (url, $0) }
+        }
+        return newest
+    }
+
+    private func scanTranscripts() -> (URL, Date)? {
         let fm = FileManager.default
         var newest: (URL, Date)?
         for root in Self.roots {
             for dir in (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: nil)) ?? [] {
                 let file = dir.appendingPathComponent(".system_generated/logs/transcript.jsonl")
-                guard let attrs = try? fm.attributesOfItem(atPath: file.path),
-                      let mtime = attrs[.modificationDate] as? Date else { continue }
+                guard let mtime = Self.mtime(file.path) else { continue }
                 if newest == nil || mtime > newest!.1 { newest = (file, mtime) }
             }
         }
         return newest
+    }
+
+    private static func mtime(_ path: String) -> Date? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        return Date(timeIntervalSince1970: TimeInterval(st.st_mtimespec.tv_sec) + TimeInterval(st.st_mtimespec.tv_nsec) / 1e9)
     }
 
     static func tail(of url: URL, bytes: UInt64 = 64 * 1024) -> Data? {
